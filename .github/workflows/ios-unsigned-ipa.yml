@@ -1,0 +1,154 @@
+name: iOS unsigned IPA (AltStore / SideStore)
+
+# Builds a DEVICE (iphoneos, arm64) Release .app with code signing OFF and
+# packages it as an unsigned .ipa. AltStore / SideStore re-sign it on install
+# with the user's own (free) Apple ID, so no paid Apple Developer account,
+# certificate, or provisioning profile is needed here.
+# This is NOT a simulator build: simulator .app bundles cannot run on a phone.
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "App.tsx"
+      - "index.ts"
+      - "app.json"
+      - "package.json"
+      - "package-lock.json"
+      - "assets-b64/**"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+
+permissions:
+  contents: write # to publish the .ipa as a GitHub Release asset
+
+concurrency:
+  group: ios-unsigned-ipa
+  cancel-in-progress: false
+
+jobs:
+  build-unsigned-ipa:
+    # xcode-27 image = macOS 27 + Xcode 27.1 default, matching the EAS
+    # sdk-58 image. Expo SDK 58 needs Xcode 26.4+; macos-26 tops out at 26.6.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      CI: "1"
+      EXPO_NO_TELEMETRY: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # The PNG icons are stored base64-encoded (assets-b64/*.b64) so the
+      # source could be pushed through tooling that only carries UTF-8 text.
+      # Restore the real PNGs before prebuild; a normal local checkout that
+      # already has assets/*.png is left untouched.
+      - name: Restore PNG assets from base64
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          for f in assets-b64/*.b64; do
+            out="assets/$(basename "$f" .b64)"
+            if [ ! -f "$out" ]; then
+              base64 -D -i "$f" -o "$out"
+              echo "restored $out"
+            fi
+          done
+          ls -la assets
+          file assets/icon.png
+
+      - name: Install JS dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Generate native iOS project (Expo prebuild)
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Install CocoaPods dependencies
+        run: pod install --project-directory=ios
+
+      - name: Build Release for physical iPhone (signing off)
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(ls -d ios/*.xcworkspace | head -n 1)"
+          SCHEME="$(xcodebuild -list -json -workspace "$WORKSPACE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')"
+          echo "Workspace: $WORKSPACE"
+          echo "Scheme:    $SCHEME"
+          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA and verify it
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP_PATH" || { echo "::error::No .app in Release-iphoneos products"; exit 1; }
+          echo "App: $APP_PATH"
+
+          # No provisioning profile / signature should ride along; the
+          # sideloading tool creates both from the user's Apple ID.
+          rm -rf "$APP_PATH/_CodeSignature" "$APP_PATH/embedded.mobileprovision"
+
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          echo "Bundle ID:  $BUNDLE_ID"
+          echo "Executable: $EXECUTABLE"
+          test "$BUNDLE_ID" = "com.sohailjr.sowacut" || { echo "::error::Unexpected bundle ID: $BUNDLE_ID"; exit 1; }
+
+          echo "Architectures:"
+          lipo -info "$APP_PATH/$EXECUTABLE"
+          lipo -info "$APP_PATH/$EXECUTABLE" | grep -q "arm64" || { echo "::error::Binary is not arm64"; exit 1; }
+
+          # LC_BUILD_VERSION platform: 2 = iOS (device), 7 = iOS Simulator.
+          PLATFORM="$(otool -l "$APP_PATH/$EXECUTABLE" | awk '/LC_BUILD_VERSION/{found=1} found && /platform/{print $2; exit}')"
+          echo "Mach-O platform: $PLATFORM (2=iOS device, 7=simulator)"
+          test "$PLATFORM" = "2" || { echo "::error::Not a device binary (platform=$PLATFORM)"; exit 1; }
+
+          test -f "$APP_PATH/main.jsbundle" || { echo "::error::main.jsbundle missing - JS not embedded"; exit 1; }
+          ls -lh "$APP_PATH/main.jsbundle"
+
+          rm -rf Payload SowaCut.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry SowaCut.ipa Payload
+          ls -lh SowaCut.ipa
+          unzip -l SowaCut.ipa | head -n 30
+
+      - name: Upload IPA as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SowaCut-unsigned-ipa
+          path: SowaCut.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA as GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ios-unsigned-v1.0.0-${{ github.run_number }}"
+          NOTES="Unsigned device IPA (arm64, bundle com.sohailjr.sowacut) built from ${{ github.sha }}. Sideload with AltStore or SideStore, which re-signs it with your Apple ID. See SIDELOAD.md in the repo. Free Apple ID signing expires after 7 days - refresh in AltStore/SideStore to keep it working."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" SowaCut.ipa --clobber
+          else
+            gh release create "$TAG" SowaCut.ipa --title "Sowa Cut iOS unsigned IPA (build ${{ github.run_number }})" --notes "$NOTES"
+          fi
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
