@@ -28,8 +28,13 @@ concurrency:
 
 jobs:
   build-unsigned-ipa:
-    # xcode-27 image = macOS 27 + Xcode 27.1 default, matching the EAS
-    # sdk-58 image. Expo SDK 58 needs Xcode 26.4+; macos-26 tops out at 26.6.
+    # macos-26-intel ships Xcode 26.6 by default; Expo SDK 58 needs Xcode
+    # 26.4+, so that satisfies it. Intel pool on purpose: runs 1 (xcode-27)
+    # and 2 (macos-26 arm64) both died queued after ~15 min with "The job
+    # was not acquired by Runner of type hosted even after multiple
+    # attempts" + "Due to capacity constraints, jobs targeting macOS arm64
+    # runners may experience longer queue times." The Intel image has the
+    # same Xcode versions and cross-compiles the arm64 iphoneos build fine.
     runs-on: macos-26-intel
     timeout-minutes: 90
     env:
@@ -79,7 +84,14 @@ jobs:
         run: |
           set -euo pipefail
           WORKSPACE="$(ls -d ios/*.xcworkspace | head -n 1)"
-          SCHEME="$(xcodebuild -list -json -workspace "$WORKSPACE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["schemes"][0])')"
+          # Do NOT take schemes[0]: a CocoaPods workspace lists every pod
+          # scheme, so [0] is a library (e.g. EXConstants), which builds
+          # fine in ~1 min but produces no .app (run 52617538402).
+          # Expo names the app scheme after the workspace.
+          SCHEME="$(basename "$WORKSPACE" .xcworkspace)"
+          echo "All schemes:"
+          xcodebuild -list -workspace "$WORKSPACE"
+          xcodebuild -list -json -workspace "$WORKSPACE" | SCHEME="$SCHEME" python3 -c 'import json,os,sys; s=json.load(sys.stdin)["workspace"]["schemes"]; assert os.environ["SCHEME"] in s, "app scheme not found in workspace schemes: %s" % s'
           echo "Workspace: $WORKSPACE"
           echo "Scheme:    $SCHEME"
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
